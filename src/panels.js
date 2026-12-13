@@ -3,6 +3,30 @@ const radios = require('./radios');
 const state = require('./state');
 const manager = require('./manager');
 
+/**
+ * Panneau d'aide (identique à Crow Bots)
+ */
+function buildHelpPanel() {
+  const embed = new EmbedBuilder()
+    .setColor(0xED4245) // Couleur rouge pour correspondre au design
+    .setTitle('Liste des commandes disponibles')
+    .addFields(
+      { name: '`/join [salon]`', value: 'Me fait rejoindre un salon' },
+      { name: '`/leave`', value: 'Me fait quitter mon salon actuel' },
+      { name: '`/mode <automatic/manual>`', value: 'En mode automatique, je rejoins automatiquement quand quelqu\'un va dans mon salon, en mode manuel je ne rejoins que quand quelqu\'un utilise la commande `/join`' },
+      { name: '`/ephemeral <admin/dj/other> <on/off>`', value: 'Configure les messages invisibles pour certains membres du serveur' },
+      { name: '`/dj <add/del> <rôle>`', value: 'Ajoute ou supprime un rôle DJ' },
+      { name: '`/settings`', value: 'Affiche les paramètres du bot' },
+      { name: '`/zebry`', value: 'Affiche une invitation pour rejoindre le serveur de support du bot' }
+    )
+    .setFooter({ text: 'Zebry Radio' });
+
+  return { embeds: [embed] };
+}
+
+/**
+ * Panneau utilisateur interactif (boutons/menus)
+ */
 function buildUserPanel(guildId, guildName = 'ce serveur') {
   const s = state.getGuild(guildId);
   const running = manager.isRunning(guildId);
@@ -50,7 +74,6 @@ function buildUserPanel(guildId, guildName = 'ce serveur') {
     ),
   ];
 
-  // Si radio custom → bouton pour changer l'URL
   if (isCustom) {
     components[1].addComponents(
       new ButtonBuilder().setCustomId(`custom_url_${guildId}`).setLabel('Changer l\'URL').setEmoji('🔗').setStyle(ButtonStyle.Primary)
@@ -60,6 +83,9 @@ function buildUserPanel(guildId, guildName = 'ce serveur') {
   return { embeds: [embed], components };
 }
 
+/**
+ * Panneau admin global
+ */
 function buildAdminPanel(client) {
   const guilds = state.listGuilds();
   const running = manager.listRunning();
@@ -96,4 +122,4 @@ function buildAdminPanel(client) {
   };
 }
 
-module.exports = { buildUserPanel, buildAdminPanel };
+module.exports = { buildHelpPanel, buildUserPanel, buildAdminPanel };
