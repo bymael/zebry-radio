@@ -1,6 +1,6 @@
 # 🦓 Zebry Radio
 
-> Bot Discord de radio multi-serveurs avec dashboard web, 14 radios intégrées et lecture de fichiers audio personnalisés.
+> Bot Discord de radio multi-serveurs avec dashboard web, 14 radios intégrées, lecture de fichiers personnalisés et gestion avancée des permissions (owner / DJ / membres).
 
 ![Node.js](https://img.shields.io/badge/Node.js-18%2B-green)
 ![Discord.js](https://img.shields.io/badge/discord.js-v14-blue)
@@ -11,29 +11,33 @@
 ## ✨ Fonctionnalités
 
 - 🎵 **14 radios françaises** prêtes à l'emploi (Skyrock, NRJ, RTL, Europe 1, France Info, Rire & Chansons…)
-- 🌍 **Multi-serveurs** — chaque serveur contrôle sa propre radio, indépendamment des autres
-- 🌐 **Dashboard web** — pilotez tous les serveurs depuis ton navigateur
-- 📁 **Fichiers perso** — jouez n'importe quel MP3/AAC/HLS via une URL directe
-- 👥 **Accessible à tous** — n'importe quel membre peut changer la radio de son serveur
-- 👑 **Mode admin** — commandes réservées à l'owner pour tout gérer
+- 🌍 **Multi-serveurs** — chaque serveur a sa propre radio, salon et configuration
+- 🌐 **Dashboard web** — pilote tous les serveurs depuis ton navigateur (http://localhost:3000)
+- 📁 **Fichiers personnalisés** — joue n'importe quel MP3/AAC/HLS via une URL directe
+- 👥 **Accessible à tous** — n'importe quel membre peut utiliser `/panel` et `/join`
+- 🎧 **Rôles DJ** — permissions intermédiaires pour la gestion radio
+- 👑 **Mode owner** — commandes sensibles réservées à l'administrateur
+- 🤖 **Mode automatique** — le bot suit automatiquement les membres qui changent de salon
 - 🛡️ **Anti-spam** — cooldown configurable par utilisateur et par serveur
-- 🔐 **Chiffrement AES-256-GCM** des tokens sensibles
-- ⚡ **Temps réel** — le dashboard se met à jour automatiquement via WebSocket
+- ⚡ **Temps réel** — le dashboard se met à jour via WebSocket
+- 🟣 **Statut Streaming** — le bot apparaît comme "en stream" sur Discord (`Zebry Dev 1.0`)
 
 ---
 
 ## 📋 Prérequis
 
-- **Node.js 18+** — [télécharger ici](https://nodejs.org)
+- **Node.js 18+** — [télécharger](https://nodejs.org)
 - Un **compte Discord** et une **application Discord** (gratuit)
-- Un serveur (VPS, PC perso, Raspberry Pi…) pour héberger le bot 24/7 *(facultatif pour tester)*
+- Un serveur (VPS, PC perso, Raspberry Pi…) pour héberger 24/7 *(facultatif pour tester)*
+- **FFmpeg** (inclus via `ffmpeg-static`, pas d'installation manuelle requise)
+- **Permissions Discord** requises : `Connect`, `Speak`, `Send Messages`, `View Channels`, `Read Message History`
 
 ---
 
 ## 🚀 Installation
 
-### 1. Cloner / créer le projet
+### 1. Cloner le projet
 
 ```bash
-mkdir zebry-radio && cd zebry-radio
-# copier tous les fichiers du projet dedans
+git clone https://github.com/bymael/zebry-radio.git
+cd zebry-radio
