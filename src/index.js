@@ -2,62 +2,231 @@ require('dotenv').config();
 const http = require('http');
 const { Server } = require('socket.io');
 const {
-  Client, GatewayIntentBits, SlashCommandBuilder, Events,
-  ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, MessageFlags,
-  ChannelType,
+  Client, GatewayIntentBits, Events, MessageFlags,
+  ChannelType, ActivityType,
+  ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder,
 } = require('discord.js');
 
 const state = require('./state');
 const manager = require('./manager');
 const panels = require('./panels');
 const apiApp = require('./api');
-const { encrypt } = require('./crypto');
+const commandDefs = require('./commands');
+const { isOwner, isDJ, getLevel, shouldBeEphemeral } = require('./permissions');
+const radios = require('./radios');
 
 if (!process.env.MASTER_TOKEN) { console.error('❌ MASTER_TOKEN manquant'); process.exit(1); }
 if (!process.env.OWNER_DISCORD_ID) { console.error('❌ OWNER_DISCORD_ID manquant'); process.exit(1); }
 if (!process.env.DASHBOARD_PASSWORD) { console.error('❌ DASHBOARD_PASSWORD manquant'); process.exit(1); }
 
-const OWNER = process.env.OWNER_DISCORD_ID;
 const COOLDOWN = parseInt(process.env.COOLDOWN_SECONDS || '30') * 1000;
+const SUPPORT_URL = process.env.SUPPORT_URL || 'https://discord.gg/zebry';
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
-
-const commands = [
-  new SlashCommandBuilder().setName('panel').setDescription('🦓 Ouvrir le panneau radio'),
-  new SlashCommandBuilder().setName('admin').setDescription('👑 Panneau administrateur (owner)'),
-].map(c => c.toJSON());
-
-client.once(Events.ClientReady, async (c) => {
-  console.log(`🦓 Zebry Radio connecté : ${c.user.tag}`);
-  console.log(`🌐 Dashboard : http://localhost:${process.env.API_PORT || 3000}`);
-  await c.application.commands.set(commands);
-  try { c.user.setActivity('🦓 /panel', { type: 3 }); } catch {}
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildPresences,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+  ],
 });
 
+// ========== READY ==========
+client.once(Events.ClientReady, async (c) => {
+  console.log(`🦓 Zebry Radio connecté : ${c.user.tag}`);
+  console.log(`👑 Owner : ${process.env.OWNER_DISCORD_ID}`);
+  console.log(`🌍 Serveurs : ${c.guilds.cache.size}`);
+  await c.application.commands.set(commandDefs.map(c => c.toJSON()));
+
+  // Statut Streaming obligatoire
+  try {
+    c.user.setActivity('Zebry Dev 1.0', {
+      type: ActivityType.Streaming,
+      url: 'https://twitch.tv/zebrydev',
+    });
+  } catch (e) { console.error('setActivity:', e.message); }
+});
+
+// ========== PING (mention du bot) ==========
+client.on(Events.MessageCreate, async (msg) => {
+  if (!msg.guild || msg.author.bot) return;
+  if (!msg.mentions.has(client.user)) return;
+
+  const prefix = process.env.PREFIX || '!';
+  await msg.reply({
+    content: `🦓 **Zebry Radio** — préfixe : \`${prefix}\`\nUtilise \`/panel\` pour le panneau radio ou \`/settings\` pour voir la config du serveur.`,
+    allowedMentions: { repliedUser: true },
+  });
+});
+
+// ========== AUTO-JOIN ==========
+client.on(Events.VoiceStateUpdate, async (oldState, newState) => {
+  if (!newState.guild) return;
+  const guildId = newState.guild.id;
+  const s = state.getGuild(guildId);
+  if (s.mode !== 'automatic') return;
+  if (!newState.channelId) return;
+  if (!newState.member || newState.member.user.bot) return;
+
+  const me = newState.guild.members.me;
+  const myChannel = me?.voice?.channelId;
+  if (!myChannel || myChannel === newState.channelId) return;
+
+  try {
+    const channel = await newState.guild.channels.fetch(newState.channelId);
+    if (channel?.type === ChannelType.GuildVoice) {
+      await manager.startRadio(guildId, newState.channelId, s.radio_key, newState.member.id, s.custom_url);
+    }
+  } catch (e) { console.error('auto-join:', e.message); }
+});
+
+// ========== INTERACTIONS ==========
 client.on(Events.InteractionCreate, async (i) => {
   if (!i.guildId) {
     if (i.isRepliable() && !i.replied && !i.deferred)
-      return i.reply({ content: '❌ Utilise dans un serveur.', flags: MessageFlags.Ephemeral });
+      return i.reply({ content: '❌ Utilise cette commande dans un serveur.', flags: MessageFlags.Ephemeral });
     return;
   }
 
-  const isOwner = i.user.id === OWNER;
   const guildId = i.guildId;
   const guildName = i.guild?.name || 'ce serveur';
+  const member = i.member;
+  const level = getLevel(member, guildId);
+  const eph = shouldBeEphemeral(member, guildId);
+
+  // Helper pour les réponses éphémères dynamiques
+  const reply = (payload) => i.reply({ ...payload, flags: eph ? MessageFlags.Ephemeral : undefined });
 
   try {
-    // ===== SLASH =====
+    // ========== SLASH COMMANDS ==========
     if (i.isChatInputCommand()) {
-      if (i.commandName === 'panel') {
-        return i.reply({ ...panels.buildUserPanel(guildId, guildName), flags: MessageFlags.Ephemeral });
+      const cmd = i.commandName;
+
+      // --- /panel ---
+      if (cmd === 'panel') {
+        return reply(panels.buildUserPanel(guildId, guildName));
       }
-      if (i.commandName === 'admin') {
-        if (!isOwner) return i.reply({ content: '❌ Admin uniquement.', flags: MessageFlags.Ephemeral });
-        return i.reply({ ...panels.buildAdminPanel(client), flags: MessageFlags.Ephemeral });
+
+      // --- /admin ---
+      if (cmd === 'admin') {
+        if (!isOwner(i.user.id)) {
+          return reply({ content: '❌ Commande réservée à l\'administrateur.' });
+        }
+        return reply(panels.buildAdminPanel(client));
+      }
+
+      // --- /join ---
+      if (cmd === 'join') {
+        const target = i.options.getChannel('salon') || member.voice?.channel;
+        if (!target) return reply({ content: '❌ Rejoins un salon vocal ou précise-en un avec `/join salon:#salon`.' });
+
+        const s = state.getGuild(guildId);
+        await i.deferReply({ flags: eph ? MessageFlags.Ephemeral : undefined });
+        try {
+          await manager.startRadio(guildId, target.id, s.radio_key, i.user.id, s.custom_url);
+          state.touchUser(guildId, i.user.id);
+          return i.editReply(`✅ Connecté à **${target.name}** — ${s.radio_key === 'custom' ? '📁 Fichier perso' : `${radios[s.radio_key]?.emoji} ${radios[s.radio_key]?.name}`}`);
+        } catch (e) {
+          return i.editReply(`❌ ${e.message}`);
+        }
+      }
+
+      // --- /leave ---
+      if (cmd === 'leave') {
+        if (!isDJ(member, guildId)) {
+          return reply({ content: '❌ Réservé aux DJ.' });
+        }
+        await manager.stopRadio(guildId);
+        return reply({ content: '👋 Déconnecté du salon vocal.' });
+      }
+
+      // --- /settings ---
+      if (cmd === 'settings') {
+        const s = state.getGuild(guildId);
+        const r = radios[s.radio_key];
+        const djRoles = s.dj_roles || [];
+        const ephSettings = s.ephemeral || {};
+
+        const lines = [
+          `🦓 **Paramètres Zebry Radio** — ${guildName}`,
+          '',
+          `📻 **Radio** : ${s.radio_key === 'custom' ? '📁 Fichier perso' : `${r?.emoji || ''} ${r?.name || '?'}`}`,
+          `🔊 **Salon** : ${s.channel_id ? `<#${s.channel_id}>` : '*Aucun*'}`,
+          `⏱️ **Statut** : ${manager.isRunning(guildId) ? '🟢 En ligne' : '⚪ Arrêté'}`,
+          `⚙️ **Mode** : ${s.mode === 'automatic' ? '🤖 Automatic' : '✋ Manual'}`,
+          '',
+          `🎧 **Rôles DJ** (${djRoles.length}) : ${djRoles.length ? djRoles.map(id => `<@&${id}>`).join(', ') : '*Aucun*'}`,
+          `💬 **Éphémère** : admin=${ephSettings.admin ? '✅' : '❌'} • dj=${ephSettings.dj ? '✅' : '❌'} • other=${ephSettings.other ? '✅' : '❌'}`,
+          `⏱️ **Cooldown** : ${COOLDOWN / 1000}s`,
+          `👤 **Dernier changement** : ${s.changed_by ? `<@${s.changed_by}>` : '*Personne*'}`,
+        ];
+        return reply({ content: lines.join('\n') });
+      }
+
+      // --- /crowbots ---
+      if (cmd === 'crowbots') {
+        return reply({ content: `🔗 **Serveur de support Zebry** : ${SUPPORT_URL}` });
+      }
+
+      // --- /mode (DJ) ---
+      if (cmd === 'mode') {
+        if (!isDJ(member, guildId)) {
+          return reply({ content: '❌ Réservé aux DJ.' });
+        }
+        const mode = i.options.getString('mode');
+        state.updateGuild(guildId, { mode });
+        return reply({ content: `✅ Mode défini sur **${mode === 'automatic' ? '🤖 Automatic' : '✋ Manual'}**.` });
+      }
+
+      // --- /ephemeral (DJ) ---
+      if (cmd === 'ephemeral') {
+        if (!isDJ(member, guildId)) {
+          return reply({ content: '❌ Réservé aux DJ.' });
+        }
+        const groupe = i.options.getString('groupe');
+        const etat = i.options.getString('etat') === 'on';
+        const s = state.getGuild(guildId);
+        const ephData = { ...(s.ephemeral || {}), [groupe]: etat };
+        state.updateGuild(guildId, { ephemeral: ephData });
+        return reply({ content: `✅ Éphémère **${groupe}** : **${etat ? 'activé' : 'désactivé'}**.` });
+      }
+
+      // --- /dj (owner) ---
+      if (cmd === 'dj') {
+        if (!isOwner(i.user.id)) {
+          return reply({ content: '❌ Réservé à l\'administrateur (owner).' });
+        }
+        const action = i.options.getString('action');
+        const role = i.options.getRole('role');
+        const s = state.getGuild(guildId);
+        let dj = [...(s.dj_roles || [])];
+
+        if (action === 'list') {
+          return reply({
+            content: dj.length
+              ? `🎧 **Rôles DJ** (${dj.length}) :\n${dj.map(id => `• <@&${id}>`).join('\n')}`
+              : '🎧 Aucun rôle DJ configuré.',
+          });
+        }
+
+        if (!role) return reply({ content: '❌ Précise un rôle avec l\'option `role`.' });
+
+        if (action === 'add') {
+          if (!dj.includes(role.id)) dj.push(role.id);
+          state.updateGuild(guildId, { dj_roles: dj });
+          return reply({ content: `✅ Rôle DJ ajouté : ${role.name}` });
+        }
+
+        if (action === 'del') {
+          dj = dj.filter(id => id !== role.id);
+          state.updateGuild(guildId, { dj_roles: dj });
+          return reply({ content: `✅ Rôle DJ retiré : ${role.name}` });
+        }
       }
     }
 
-    // ===== BUTTONS =====
+    // ========== BOUTONS ==========
     if (i.isButton()) {
       if (i.customId.startsWith('refresh_') || i.customId.startsWith('back_')) {
         return i.update(panels.buildUserPanel(guildId, guildName));
@@ -71,7 +240,6 @@ client.on(Events.InteractionCreate, async (i) => {
         return i.showModal(m);
       }
 
-      // Bouton "Changer l'URL" pour le fichier perso
       if (i.customId.startsWith('custom_url_')) {
         const m = new ModalBuilder().setCustomId(`modal_custom_${guildId}`).setTitle('URL du fichier audio');
         m.addComponents(new ActionRowBuilder().addComponents(
@@ -83,29 +251,37 @@ client.on(Events.InteractionCreate, async (i) => {
       if (i.customId.startsWith('start_radio_')) {
         const s = state.getGuild(guildId);
         if (!s.channel_id) return i.reply({ content: '❌ Choisis d\'abord un salon.', flags: MessageFlags.Ephemeral });
-        if (s.radio_key === 'custom' && !s.custom_url) return i.reply({ content: '❌ Configure l\'URL du fichier perso d\'abord.', flags: MessageFlags.Ephemeral });
+        if (s.radio_key === 'custom' && !s.custom_url) return i.reply({ content: '❌ Configure l\'URL du fichier perso.', flags: MessageFlags.Ephemeral });
 
         const cd = state.getCooldown(guildId, i.user.id, COOLDOWN);
-        if (cd > 0 && !isOwner) return i.reply({ content: `⏱️ Patiente ${cd}s.`, flags: MessageFlags.Ephemeral });
+        if (cd > 0 && !isOwner(i.user.id) && !isDJ(member, guildId)) {
+          return i.reply({ content: `⏱️ Patiente **${cd}s**.`, flags: MessageFlags.Ephemeral });
+        }
 
         await i.deferUpdate();
         try {
           await manager.startRadio(guildId, s.channel_id, s.radio_key, i.user.id, s.custom_url);
           state.touchUser(guildId, i.user.id);
           return i.editReply(panels.buildUserPanel(guildId, guildName));
-        } catch (e) { return i.followUp({ content: `❌ ${e.message}`, flags: MessageFlags.Ephemeral }); }
+        } catch (e) {
+          return i.followUp({ content: `❌ ${e.message}`, flags: MessageFlags.Ephemeral });
+        }
       }
 
       if (i.customId.startsWith('stop_radio_')) {
+        if (!isDJ(member, guildId)) {
+          return i.reply({ content: '❌ Réservé aux DJ.', flags: MessageFlags.Ephemeral });
+        }
         await i.deferUpdate();
         await manager.stopRadio(guildId);
         state.touchUser(guildId, i.user.id);
         return i.editReply(panels.buildUserPanel(guildId, guildName));
       }
 
-      // Admin
+      // --- Admin ---
       if (i.customId.startsWith('admin_')) {
-        if (!isOwner) return i.reply({ content: '❌ Admin uniquement.', flags: MessageFlags.Ephemeral });
+        if (!isOwner(i.user.id)) return i.reply({ content: '❌ Admin uniquement.', flags: MessageFlags.Ephemeral });
+
         if (i.customId === 'admin_stop_all') {
           await i.deferUpdate();
           for (const gid of manager.listRunning()) await manager.stopRadio(gid);
@@ -121,26 +297,25 @@ client.on(Events.InteractionCreate, async (i) => {
       }
     }
 
-    // ===== SELECT radio =====
+    // ========== SELECT MENU RADIO ==========
     if (i.isStringSelectMenu() && i.customId.startsWith('pick_radio_')) {
       const radioKey = i.values[0];
       const cd = state.getCooldown(guildId, i.user.id, COOLDOWN);
-      if (cd > 0 && !isOwner) return i.reply({ content: `⏱️ Patiente ${cd}s.`, flags: MessageFlags.Ephemeral });
+      if (cd > 0 && !isOwner(i.user.id) && !isDJ(member, guildId)) {
+        return i.reply({ content: `⏱️ Patiente **${cd}s**.`, flags: MessageFlags.Ephemeral });
+      }
 
       await i.deferUpdate();
       try {
         if (radioKey === 'custom') {
-          // Demande l'URL via un modal
           const s = state.getGuild(guildId);
           if (s.custom_url) {
-            // Déjà configuré → on utilise
             if (manager.isRunning(guildId)) await manager.changeRadio(guildId, 'custom', i.user.id, s.custom_url);
             else state.updateGuild(guildId, { radio_key: 'custom' });
           } else {
-            // Pas encore d'URL → ouvre un modal
             const m = new ModalBuilder().setCustomId(`modal_custom_${guildId}`).setTitle('URL du fichier audio');
             m.addComponents(new ActionRowBuilder().addComponents(
-              new TextInputBuilder().setCustomId('url').setLabel('URL directe (MP3/AAC/HLS)').setStyle(TextInputStyle.Short).setRequired(true)
+              new TextInputBuilder().setCustomId('url').setLabel('URL directe').setStyle(TextInputStyle.Short).setRequired(true)
             ));
             return i.showModal(m);
           }
@@ -150,10 +325,12 @@ client.on(Events.InteractionCreate, async (i) => {
         }
         state.touchUser(guildId, i.user.id);
         return i.editReply(panels.buildUserPanel(guildId, guildName));
-      } catch (e) { return i.followUp({ content: `❌ ${e.message}`, flags: MessageFlags.Ephemeral }); }
+      } catch (e) {
+        return i.followUp({ content: `❌ ${e.message}`, flags: MessageFlags.Ephemeral });
+      }
     }
 
-    // ===== MODALS =====
+    // ========== MODALS ==========
     if (i.isModalSubmit()) {
       if (i.customId.startsWith('modal_channel_')) {
         const channelId = i.fields.getTextInputValue('channel_id').trim();
@@ -180,11 +357,9 @@ client.on(Events.InteractionCreate, async (i) => {
 
       if (i.customId.startsWith('modal_custom_')) {
         const url = i.fields.getTextInputValue('url').trim();
-        if (!/^https?:\/\/.+/i.test(url)) return i.reply({ content: '❌ URL invalide (http/https requis).', flags: MessageFlags.Ephemeral });
+        if (!/^https?:\/\/.+/i.test(url)) return i.reply({ content: '❌ URL invalide.', flags: MessageFlags.Ephemeral });
         state.updateGuild(guildId, { radio_key: 'custom', custom_url: url });
-        if (manager.isRunning(guildId)) {
-          await manager.changeRadio(guildId, 'custom', i.user.id, url);
-        }
+        if (manager.isRunning(guildId)) await manager.changeRadio(guildId, 'custom', i.user.id, url);
         return i.update(panels.buildUserPanel(guildId, guildName));
       }
     }
@@ -197,15 +372,16 @@ client.on(Events.InteractionCreate, async (i) => {
   }
 });
 
-// ===== HTTP (API + WS) =====
+// ========== HTTP ==========
 const server = http.createServer(apiApp);
 const io = new Server(server);
 io.on('connection', (s) => console.log('🔌 WS:', s.id));
 manager.setIO?.(io);
 apiApp.set('client', client);
 
-server.listen(process.env.API_PORT || 3000, () => {
-  console.log(`🌐 Dashboard : http://localhost:${process.env.API_PORT || 3000}`);
+const PORT = process.env.API_PORT || 3000;
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`🌐 Dashboard : http://0.0.0.0:${PORT}`);
 });
 
 client.login(process.env.MASTER_TOKEN);
